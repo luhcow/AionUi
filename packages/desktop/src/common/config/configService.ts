@@ -1,3 +1,4 @@
+import { attachCsrfHeader } from '../adapter/httpBridge';
 import type { ConfigKey, ConfigKeyMap } from './configKeys';
 
 type Subscriber = (value: unknown) => void;
@@ -24,6 +25,7 @@ async function fetchJson<T>(method: string, path: string, body?: unknown): Promi
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
+  attachCsrfHeader(method, headers);
   const response = await fetch(url, {
     method,
     headers,

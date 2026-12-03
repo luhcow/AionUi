@@ -184,23 +184,46 @@ function isAuthEndpoint(path: string): boolean {
   return path.startsWith(REFRESH_ENDPOINT) || path === '/login' || path === '/logout';
 }
 
+const CSRF_COOKIE_NAME = 'aionui-csrf-token';
+const CSRF_MUTATING_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
+
 /**
- * Resolve the Core CSRF double-submit token for the current context.
- *
- * The open-source WebUI removed its CSRF layer with the legacy webserver (M6);
- * a double-submit scheme is slated to return in M7. Until then this is a stub
- * that reports "no token available", so the shared session-refresh primitive
- * (`sessionRefresh.ts`) attaches no `x-csrf-token` header and the backend —
- * which enforces no CSRF check here — accepts the request unchanged.
- *
- * It exists as the single seam every state-changing request would call for its
- * token, so restoring CSRF in M7 (and the aionpro superset, whose backend does
- * enforce the double-submit check) only swaps this body — no caller changes.
- *
- * Returns '' — always, for now.
+ * Resolve the Core CSRF double-submit token from `document.cookie` in WebUI mode.
+ * Returns '' in Electron/Node contexts where `document` is absent or no CSRF
+ * cookie has been issued yet.
  */
 export function resolveCoreCsrfToken(): string {
+  if (typeof document === 'undefined' || !document.cookie) {
+    return '';
+  }
+  for (const rawCookie of document.cookie.split(';')) {
+    const eqIdx = rawCookie.indexOf('=');
+    if (eqIdx === -1) continue;
+    const name = rawCookie.slice(0, eqIdx).trim();
+    if (name !== CSRF_COOKIE_NAME) continue;
+    const rawValue = rawCookie.slice(eqIdx + 1).trim();
+    if (!rawValue) return '';
+    try {
+      return decodeURIComponent(rawValue);
+    } catch {
+      return rawValue;
+    }
+  }
   return '';
+}
+
+/** Attach `x-csrf-token` on state-changing requests when running with a CSRF cookie. */
+export function attachCsrfHeader(method: string, headers: Record<string, string>): void {
+  if (!CSRF_MUTATING_METHODS.has(method.toUpperCase())) {
+    return;
+  }
+  if (headers['x-csrf-token'] || headers['X-CSRF-Token']) {
+    return;
+  }
+  const token = resolveCoreCsrfToken();
+  if (token) {
+    headers['x-csrf-token'] = token;
+  }
 }
 
 function sendHttpRequest(
@@ -232,6 +255,7 @@ export async function httpRequest<T>(
   if (options?.headers) {
     Object.assign(headers, options.headers);
   }
+  attachCsrfHeader(method, headers);
 
   console.debug(
     `[httpBridge] ${method} ${path}`,
@@ -248,6 +272,8 @@ export async function httpRequest<T>(
     console.debug(`[httpBridge] ${method} ${path} → 401, attempting session refresh`);
     const refreshed = await refreshSession();
     if (refreshed) {
+      delete headers['x-csrf-token'];
+      attachCsrfHeader(method, headers);
       console.debug(`[httpBridge] session refreshed, replaying ${method} ${path}`);
       response = await sendHttpRequest(method, path, headers, body);
     }

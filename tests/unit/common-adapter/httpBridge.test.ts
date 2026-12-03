@@ -25,6 +25,7 @@ import {
   wsMappedEmitter,
   stubEmitter,
   httpRequest,
+  resolveCoreCsrfToken,
 } from '@/common/adapter/httpBridge';
 
 type FakeSocketEventMap = {
@@ -534,6 +535,31 @@ describe('httpBridge', () => {
 
       expect(fetchSpy.mock.calls[0][1]?.method).toBe('DELETE');
       expect(fetchSpy.mock.calls[0][1]?.body).toBeUndefined();
+    });
+  });
+
+  describe('CSRF double-submit header', () => {
+    it('reads aionui-csrf-token from document.cookie and attaches x-csrf-token on mutating requests', async () => {
+      vi.stubGlobal('document', { cookie: 'other=1; aionui-csrf-token=tok%2Fabc123; theme=dark' });
+      expect(resolveCoreCsrfToken()).toBe('tok/abc123');
+
+      const fetchSpy = vi.fn().mockImplementation(
+        async () =>
+          new Response(JSON.stringify({ success: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+      );
+      vi.stubGlobal('fetch', fetchSpy);
+      vi.spyOn(console, 'debug').mockImplementation(() => {});
+
+      await httpDelete('/api/conversations/8864ab83').invoke();
+      await httpGet('/api/conversations').invoke();
+
+      expect(fetchSpy.mock.calls[0][1]?.headers).toMatchObject({ 'x-csrf-token': 'tok/abc123' });
+      expect(
+        (fetchSpy.mock.calls[1][1]?.headers as Record<string, string> | undefined)?.['x-csrf-token']
+      ).toBeUndefined();
     });
   });
 });

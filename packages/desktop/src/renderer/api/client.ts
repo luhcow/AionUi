@@ -1,3 +1,5 @@
+import { attachCsrfHeader } from '../../common/adapter/httpBridge';
+
 /**
  * HTTP client factory for communicating with the aioncore server.
  *
@@ -31,6 +33,7 @@ async function request<T>(
   const url = `${baseURL}${path}`;
   const headers: Record<string, string> = { ...options?.headers };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
+  attachCsrfHeader(method, headers);
 
   const response = await fetch(url, {
     method,
