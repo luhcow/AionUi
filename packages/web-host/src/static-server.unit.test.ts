@@ -420,4 +420,60 @@ describe('static-server', () => {
     expect(typeof h2.networkUrl === 'string' || h2.networkUrl === undefined).toBe(true);
     await h2.stop();
   });
+
+  it('strips spoofed X-Forwarded-For and X-Real-IP headers by default', async () => {
+    let seenXff: string | string[] | undefined;
+    let seenRealIp: string | string[] | undefined;
+    const backend = await startMockBackend((req, res) => {
+      seenXff = req.headers['x-forwarded-for'];
+      seenRealIp = req.headers['x-real-ip'];
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    stopBackend = backend.close;
+    handle = await startStaticServer({ staticDir, backendPort: backend.port, port: 0, trustProxy: false });
+
+    const r = await fetch(`${handle.localUrl}/login`, {
+      method: 'POST',
+      headers: {
+        'x-forwarded-for': '203.0.113.99',
+        'x-real-ip': '203.0.113.88',
+        'cf-connecting-ip': '203.0.113.77',
+      },
+    });
+    expect(r.status).toBe(200);
+    expect(seenXff).toBe('127.0.0.1');
+    expect(seenRealIp).toBe('127.0.0.1');
+  });
+
+  it('honors valid CF-Connecting-IP when trustProxy=true behind loopback proxy', async () => {
+    let seenXff: string | string[] | undefined;
+    const backend = await startMockBackend((req, res) => {
+      seenXff = req.headers['x-forwarded-for'];
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    stopBackend = backend.close;
+    handle = await startStaticServer({ staticDir, backendPort: backend.port, port: 0, trustProxy: true });
+
+    const r1 = await fetch(`${handle.localUrl}/login`, {
+      method: 'POST',
+      headers: {
+        'cf-connecting-ip': '198.51.100.42',
+        'x-forwarded-for': '203.0.113.99',
+      },
+    });
+    expect(r1.status).toBe(200);
+    expect(seenXff).toBe('198.51.100.42');
+
+    const r2 = await fetch(`${handle.localUrl}/login`, {
+      method: 'POST',
+      headers: {
+        'cf-connecting-ip': 'not-an-ip',
+        'x-forwarded-for': 'bad-value',
+      },
+    });
+    expect(r2.status).toBe(200);
+    expect(seenXff).toBe('127.0.0.1');
+  });
 });

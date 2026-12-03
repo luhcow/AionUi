@@ -20,6 +20,7 @@ export type StaticServerOptions = {
   backendPort: number;
   port?: number;
   allowRemote?: boolean;
+  trustProxy?: boolean;
 };
 
 export type StaticServerHandle = {
@@ -76,13 +77,66 @@ function getLanIP(): string | null {
   return pickLanIP(networkInterfaces());
 }
 
-function forwardToBackend(req: IncomingMessage, res: ServerResponse, backendPort: number): void {
+function normalizePeerIp(addr: string | undefined): string {
+  if (!addr) return 'unknown';
+  const trimmed = addr.trim();
+  if (!trimmed) return 'unknown';
+  return trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed;
+}
+
+function isPrivateOrLoopbackIp(ip: string): boolean {
+  if (ip === '::1' || ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) {
+    return true;
+  }
+  if (ip.startsWith('127.') || ip.startsWith('10.') || ip.startsWith('192.168.')) {
+    return true;
+  }
+  const m = /^172\.(\d+)\./.exec(ip);
+  if (m) {
+    const second = Number(m[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+function resolveClientIp(headers: http.IncomingHttpHeaders, peerIp: string, trustProxy: boolean): string {
+  if (trustProxy && isPrivateOrLoopbackIp(peerIp)) {
+    const cfIp = typeof headers['cf-connecting-ip'] === 'string' ? headers['cf-connecting-ip'].trim() : '';
+    if (cfIp && net.isIP(cfIp) !== 0) return cfIp;
+
+    const realIp = typeof headers['x-real-ip'] === 'string' ? headers['x-real-ip'].trim() : '';
+    if (realIp && net.isIP(realIp) !== 0) return realIp;
+
+    const xff = typeof headers['x-forwarded-for'] === 'string' ? headers['x-forwarded-for'] : '';
+    if (xff) {
+      const parts = xff
+        .split(',')
+        .map((p) => p.trim())
+        .filter((p) => net.isIP(p) !== 0);
+      // Walk right-to-left to pick the closest client IP before trusted proxies
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (!isPrivateOrLoopbackIp(parts[i])) return parts[i];
+      }
+      if (parts.length > 0) return parts[0];
+    }
+  }
+  return peerIp;
+}
+
+function forwardToBackend(req: IncomingMessage, res: ServerResponse, backendPort: number, clientIp: string): void {
+  const headers: http.IncomingHttpHeaders = { ...req.headers, host: `127.0.0.1:${backendPort}` };
+  delete headers['x-forwarded-for'];
+  delete headers['x-real-ip'];
+  if (clientIp && clientIp !== 'unknown') {
+    headers['x-forwarded-for'] = clientIp;
+    headers['x-real-ip'] = clientIp;
+  }
   const options: http.RequestOptions = {
     hostname: '127.0.0.1',
     port: backendPort,
     path: req.url,
     method: req.method,
-    headers: { ...req.headers, host: `127.0.0.1:${backendPort}` },
+    headers,
   };
   const proxy = http.request(options, (proxyRes) => {
     res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
@@ -110,7 +164,12 @@ const PEEK_LIMIT_BYTES = 4096;
  * from `client` during peek are replayed to the upstream as the first write,
  * so the endpoint sees the full HTTP request as-sent.
  */
-function spliceToTcpEndpoint(client: Socket, targetPort: number, initialBytes: Buffer): void {
+function spliceToTcpEndpoint(
+  client: Socket,
+  targetPort: number,
+  initialBytes: Buffer,
+  peerIpMap?: Map<number, string>
+): void {
   client.setNoDelay(true);
   client.setKeepAlive(true);
   client.setTimeout(0);
@@ -123,15 +182,24 @@ function spliceToTcpEndpoint(client: Socket, targetPort: number, initialBytes: B
   // span multiple TCP segments) lose their tail bytes and the backend hangs
   // forever waiting for the missing Content-Length (issue #4058).
   client.pause();
+  const peerIp = normalizePeerIp(client.remoteAddress);
+  let upstreamLocalPort: number | undefined;
   const upstream = net.connect({ host: '127.0.0.1', port: targetPort });
   upstream.setNoDelay(true);
   upstream.setKeepAlive(true);
   upstream.once('connect', () => {
+    if (peerIpMap && upstream.localPort) {
+      upstreamLocalPort = upstream.localPort;
+      peerIpMap.set(upstreamLocalPort, peerIp);
+    }
     if (initialBytes.length > 0) upstream.write(initialBytes);
     upstream.pipe(client);
     client.pipe(upstream);
   });
   const tearDown = (): void => {
+    if (peerIpMap && upstreamLocalPort !== undefined) {
+      peerIpMap.delete(upstreamLocalPort);
+    }
     client.destroy();
     upstream.destroy();
   };
@@ -162,7 +230,10 @@ function peekWsRoute(buf: Buffer): boolean | null {
 export async function startStaticServer(opts: StaticServerOptions): Promise<StaticServerHandle> {
   const port = opts.port ?? DEFAULT_PORT;
   const allowRemote = opts.allowRemote === true;
+  const trustProxy =
+    opts.trustProxy ?? (process.env.AIONUI_TRUST_PROXY === '1' || process.env.AIONUI_TRUST_PROXY === 'true');
   const host = allowRemote ? '0.0.0.0' : '127.0.0.1';
+  const peerIpMap = new Map<number, string>();
 
   // The HTTP server listens only on loopback — user traffic hits the outer
   // net.Server first. We route to this server for everything except WS
@@ -184,7 +255,11 @@ export async function startStaticServer(opts: StaticServerOptions): Promise<Stat
       // /login and /logout are aionui-auth's top-level auth endpoints: proxy them too
       // so WebUI browser clients reach the backend without a path-rewrite.
       if (req.url.startsWith('/api/') || req.url.startsWith('/api?') || req.url === '/login' || req.url === '/logout') {
-        forwardToBackend(req, res, opts.backendPort);
+        const peerIp =
+          (req.socket.remotePort ? peerIpMap.get(req.socket.remotePort) : undefined) ??
+          normalizePeerIp(req.socket.remoteAddress);
+        const clientIp = resolveClientIp(req.headers, peerIp, trustProxy);
+        forwardToBackend(req, res, opts.backendPort, clientIp);
         return;
       }
 
@@ -236,7 +311,7 @@ export async function startStaticServer(opts: StaticServerOptions): Promise<Stat
       if (decision === null && peeked.length < PEEK_LIMIT_BYTES) return;
       cleanup();
       const target = decision === true ? opts.backendPort : internalPort;
-      spliceToTcpEndpoint(client, target, peeked);
+      spliceToTcpEndpoint(client, target, peeked, decision === true ? undefined : peerIpMap);
     };
     const onEarlyError = (): void => {
       cleanup();
